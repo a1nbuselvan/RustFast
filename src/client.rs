@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::Write;
 use std::net::TcpStream;
 
@@ -6,15 +7,24 @@ fn main() {
         Ok(mut stream) => {
             println!("Connected to RustDrop server!");
 
-            let message = "Hello from RustDrop!";
+            let file_data = match fs::read("test.txt") {
+                Ok(data) => data,
 
-            match stream.write_all(message.as_bytes()) {
+                Err(error) => {
+                    println!("Failed to read file: {}", error);
+                    return;
+                }
+            };
+
+            println!("File size: {} bytes", file_data.len());
+
+            match stream.write_all(&file_data) {
                 Ok(_) => {
-                    println!("Message sent!");
+                    println!("File sent successfully!");
                 }
 
                 Err(error) => {
-                    println!("Failed to send message: {}", error);
+                    println!("Failed to send file: {}", error);
                 }
             }
         }
