@@ -1,8 +1,6 @@
-use axum::{Json, Router, extract::State, response::Html, routing::get};
 use clap::Parser;
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rustdrop::{CHUNK, MAGIC, START, TransferMeta, decrypt, read_json, safe_filename, write_json};
-use serde::Serialize;
 use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
 use tokio::{
     fs,
@@ -16,8 +14,6 @@ use uuid::Uuid;
 struct Args {
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    #[arg(long, default_value_t = 8081)]
-    web_port: u16,
     #[arg(long, env = "RUSTDROP_PASSWORD")]
     password: String,
     #[arg(long, default_value = "received_files")]
@@ -29,12 +25,6 @@ struct App {
     password: String,
     transfers: Arc<Mutex<HashMap<Uuid, TransferMeta>>>,
 }
-#[derive(Serialize)]
-struct FileInfo {
-    name: String,
-    bytes: u64,
-}
-
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
@@ -50,22 +40,11 @@ async fn main() -> io::Result<()> {
         password: args.password,
         transfers: Arc::new(Mutex::new(HashMap::new())),
     };
-    let web = Router::new()
-        .route("/", get(page))
-        .route("/api/files", get(files))
-        .with_state(app.clone());
-    let web_port = args.web_port;
-    tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind(("0.0.0.0", web_port))
-            .await
-            .unwrap();
-        axum::serve(listener, web).await.unwrap();
-    });
     let _mdns = advertise(args.port)?;
     let listener = TcpListener::bind(("0.0.0.0", args.port)).await?;
     println!(
-        "RustFast receiver on tcp://0.0.0.0:{}\nWeb GUI: http://127.0.0.1:{}\nDiscovery: _rustdrop._tcp.local.",
-        args.port, args.web_port
+        "RustFast receiver on tcp://0.0.0.0:{}\nDiscovery: _rustdrop._tcp.local.",
+        args.port
     );
     loop {
         let (s, p) = listener.accept().await?;
@@ -197,31 +176,4 @@ async fn assemble(a: &App, m: &TransferMeta) -> io::Result<()> {
             .await?
     }
     o.flush().await
-}
-async fn files(State(a): State<App>) -> Json<Vec<FileInfo>> {
-    let mut out = Vec::new();
-    if let Ok(mut d) = fs::read_dir(&a.output).await {
-        while let Ok(Some(e)) = d.next_entry().await {
-            if let Ok(m) = e.metadata().await {
-                if m.is_file() {
-                    out.push(FileInfo {
-                        name: e.file_name().to_string_lossy().into_owned(),
-                        bytes: m.len(),
-                    })
-                }
-            }
-        }
-    }
-    Json(out)
-}
-async fn page() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
-<title>RustFast</title><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-*{box-sizing:border-box}body{margin:0;background:#e9e6df;color:#111;font-family:Arial,Helvetica,sans-serif}.shell{max-width:1180px;min-height:calc(100vh - 56px);margin:28px auto;padding:28px 34px;border:8px solid #111;background:#f8f7f3;overflow:hidden}.top{display:flex;justify-content:space-between;border-bottom:3px solid #111;padding-bottom:18px}.brand{font-size:42px;font-weight:900;letter-spacing:-3px}.brand span,.red{color:#ff4c56}.sub,.eyebrow,.footer{font-size:11px;font-weight:800;letter-spacing:1.4px}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#42c471;margin-right:8px}.hero{display:grid;grid-template-columns:1fr .8fr;align-items:end;gap:30px;padding:62px 0 30px}.display{font-size:clamp(78px,16vw,210px);line-height:.7;letter-spacing:-13px;font-weight:900}.orbit{width:205px;height:205px;border:5px solid #111;border-radius:50%;margin-left:auto;position:relative;background:#fff}.orbit:before,.orbit:after{content:"";position:absolute;border:4px solid #111;border-radius:50%}.orbit:before{inset:34px}.orbit:after{inset:71px;background:#ff4c56}.orbit b{position:absolute;top:88px;left:-36px;right:-36px;border-top:5px solid #111;transform:rotate(-24deg)}.lead{font-size:21px;font-weight:700;line-height:1.02;max-width:350px}.grid{display:grid;grid-template-columns:1fr 1fr 1.2fr;border-top:3px solid #111}.panel{padding:20px;min-height:215px;border-right:3px solid #111}.panel:last-child{border:0}.big{font-size:33px;font-weight:900;line-height:.95;letter-spacing:-2px;margin:26px 0 16px}.panel p{line-height:1.25}.button{border:3px solid #111;background:#ffeb5c;color:#111;font-size:14px;font-weight:900;padding:12px;box-shadow:4px 4px #111;cursor:pointer}.hint{margin-top:12px;background:#111;color:#fff;padding:11px;font:12px ui-monospace,monospace;word-break:break-word}.files{list-style:none;padding:0;margin:12px 0;max-height:150px;overflow:auto}.files li{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-top:1px solid #aaa;font-size:14px;font-weight:700}.empty{color:#777;font-style:italic}.footer{display:flex;justify-content:space-between;border-top:3px solid #111;padding-top:14px}@media(max-width:700px){.shell{margin:0;border-width:5px;padding:20px}.hero,.grid{grid-template-columns:1fr}.orbit{display:none}.panel{min-height:auto;border-right:0;border-bottom:3px solid #111}.display{letter-spacing:-8px}}
-</style>
-<main class="shell"><header class="top"><div><div class="brand">RUST<span>FAST</span></div><div class="sub">LOCAL FILE SHARING SYSTEM</div></div><div class="sub"><i class="dot"></i>RECEIVER READY</div></header><section class="hero"><div class="display">SEND<br><span class="red">FAST.</span></div><div><div class="orbit"><b></b></div><p class="lead">PRIVATE FILE SHARING, <span class="red">BUILT FOR YOUR LOCAL NETWORK.</span></p></div></section><section class="grid"><article class="panel"><div class="eyebrow">01 — RECEIVE</div><div class="big">WAITING FOR<br>YOUR FILES.</div><p>Keep this page open while another device sends files to this laptop.</p></article><article class="panel"><div class="eyebrow">02 — CONNECT</div><div class="big">USE THE<br>SHARED PASSWORD.</div><p>Transfers are encrypted, resumable, and use adaptive chunk workers.</p></article><article class="panel"><div class="eyebrow">03 — SEND FROM ANOTHER LAPTOP</div><button class="button" onclick="copyCommand()">COPY SEND COMMAND</button><div class="hint" id="command">cargo run --bin client -- &lt;this-laptop-ip&gt;:8080 &lt;file&gt; --password &quot;your-password&quot;</div><ul id="files" class="files"><li class="empty">Loading received files…</li></ul></article></section><footer class="footer"><span>RUSTFAST / ENCRYPTED / RESUMABLE</span><span id="count">0 FILES RECEIVED</span></footer></main>
-<script>async function refresh(){const a=await fetch('/api/files').then(r=>r.json());files.innerHTML=a.length?a.map(x=>`<li><span>${x.name}</span><span>${x.bytes} B</span></li>`).join(''):'<li class="empty">No completed files yet.</li>';count.textContent=`${a.length} FILE${a.length===1?'':'S'} RECEIVED`}function copyCommand(){navigator.clipboard.writeText(command.textContent);event.target.textContent='COPIED!';setTimeout(()=>event.target.textContent='COPY SEND COMMAND',1200)}refresh();setInterval(refresh,4000)</script>"#,
-    )
 }

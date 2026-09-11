@@ -7,8 +7,7 @@
 ```bash
 cargo run --bin server -- --password "choose-a-shared-password"
 ```
-
-The server listens on TCP `8080`, announces itself as `_rustdrop._tcp.local.`, serves a browser GUI/API on `http://127.0.0.1:8081`, and creates `received_files/` if necessary.
+The server listens on TCP `8080`, announces itself as `_rustdrop._tcp.local.`, and creates `received_files/` if necessary.
 
 ## Send a file
 
@@ -36,7 +35,7 @@ Each file is split into 1 MiB chunks. The receiver persists chunks and a manifes
 
 Chunks use AES-256-GCM with a fresh nonce per chunk; both peers must use the same password. The client starts with the requested number of workers (default 2), increases concurrency after fast batches, and reduces it after slow batches. Metadata and encrypted chunks travel on separate TCP connections using the `RDP2` custom protocol.
 
-`--qr` prints a terminal QR invitation for the endpoint. The HTTP browser GUI lists completed received files; `GET /api/files` provides the same status as JSON.
+`--qr` prints a terminal QR invitation for the endpoint.
 
 ## Test locally
 

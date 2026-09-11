@@ -19,9 +19,10 @@ use tokio::{
 use uuid::Uuid;
 #[derive(Parser)]
 struct Args {
-    #[arg(required_unless_present = "discover")]
+    #[arg(index = 1)]
     server: Option<String>,
-    file: PathBuf,
+    #[arg(index = 2)]
+    file: Option<PathBuf>,
     #[arg(long, env = "RUSTDROP_PASSWORD")]
     password: String,
     #[arg(long, default_value_t = 2)]
@@ -40,14 +41,18 @@ async fn main() -> io::Result<()> {
             "set --password or RUSTDROP_PASSWORD",
         ));
     }
-    let server = match a.server {
-        Some(server) => server,
-        None => discover()?,
+    let (server, file) = if a.discover {
+        // With `--discover`, the first optional positional is the file path.
+        let file = a.file.or_else(|| a.server.map(PathBuf::from));
+        (discover()?, file)
+    } else {
+        (a.server.ok_or_else(usage_error)?, a.file)
     };
     if a.qr {
         show_qr(&server)?
     }
-    let local = state(&a.file).await?;
+    let file = file.ok_or_else(usage_error)?;
+    let local = state(&file).await?;
     let mut todo = begin(&server, &local.meta).await?;
     println!(
         "{}: {} of {} chunks pending",
@@ -64,7 +69,7 @@ async fn main() -> io::Result<()> {
         for i in batch {
             let server = server.clone();
             let password = a.password.clone();
-            let file = a.file.clone();
+            let file = file.clone();
             let meta = local.meta.clone();
             jobs.spawn(async move { send(&server, &password, &file, &meta, i).await });
         }
@@ -99,6 +104,12 @@ async fn main() -> io::Result<()> {
     }
     println!("Transfer complete: {}", local.meta.filename);
     Ok(())
+}
+fn usage_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Usage: client <server-ip:port> <file-path> --password <password>\n   or: client --discover <file-path> --password <password>",
+    )
 }
 fn discover() -> io::Result<String> {
     let daemon = ServiceDaemon::new().map_err(io::Error::other)?;

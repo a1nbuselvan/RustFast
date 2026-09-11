@@ -14,7 +14,6 @@ path = "src/client.rs"
 
 [dependencies]
 aes-gcm = "0.10"
-axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 mdns-sd = "0.13"
 qrcode = "0.14"
