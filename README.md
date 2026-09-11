@@ -1,51 +1,51 @@
-# RustDrop
+# RustFast
 
-**RustDrop: Adaptive and Resumable Local File Sharing System** transfers local-network files as encrypted chunks. Interrupted transfers resume automatically when the same client command is run again.
+RustFast is a command-line tool for encrypted, resumable file sharing between two laptops on the same local network.
 
-## Run the server
+## What it does
 
-```bash
-cargo run --bin server -- --password "choose-a-shared-password"
-```
-The server listens on TCP `8080`, announces itself as `_rustdrop._tcp.local.`, and creates `received_files/` if necessary.
+- Transfers files over TCP.
+- Splits large files into 1 MiB chunks instead of loading them into memory.
+- Encrypts every chunk with AES-256-GCM.
+- Resumes an interrupted transfer when you repeat the same client command.
+- Adjusts concurrent chunk uploads between 1 and 8 workers.
 
-## Send a file
+RustFast is CLI-only. It has no GUI, HTTP server, browser interface, QR flow, or device-discovery service.
 
-```bash
-cargo run --bin client -- <server-ip>:8080 <file-path> --password "choose-a-shared-password"
-```
+## Receiver laptop
 
-To use LAN discovery instead of entering an address:
-
-```bash
-cargo run --bin client -- --discover <file-path> --password "choose-a-shared-password"
-```
-
-For two terminals on the same computer:
+Start the receiver and keep the terminal open:
 
 ```bash
-cargo run --bin client -- 127.0.0.1:8080 test.txt --password "choose-a-shared-password" --qr
+cargo run --bin server -- --password "your-shared-password"
 ```
 
-The server saves the result as `received_files/<original-filename>`.
+It listens on `0.0.0.0:8080`. This means it accepts connections on every network interface. Find the receiver's Wi-Fi IP address and give that address to the sender. For example, if it is `172.20.10.2`, the sender connects to `172.20.10.2:8080`.
 
-## Features and protocol
+Completed files are saved in `received_files/`.
 
-Each file is split into 1 MiB chunks. The receiver persists chunks and a manifest under `received_files/.rustdrop/`, reports only missing chunk numbers, then reconstructs the original file once all chunks arrive. The client keeps a small `<file>.rustdrop.json` sidecar so a rerun resumes the same transfer.
+## Sender laptop
 
-Chunks use AES-256-GCM with a fresh nonce per chunk; both peers must use the same password. The client starts with the requested number of workers (default 2), increases concurrency after fast batches, and reduces it after slow batches. Metadata and encrypted chunks travel on separate TCP connections using the `RDP2` custom protocol.
-
-`--qr` prints a terminal QR invitation for the endpoint.
-
-## Test locally
-
-1. In terminal one, start the server.
-2. In terminal two, run the client command above.
-3. Confirm `received_files/test.txt` was created.
-4. Compare the original and received files:
+Run this from the RustFast project directory:
 
 ```bash
-cmp test.txt received_files/test.txt
+cargo run --bin client -- <receiver-ip>:8080 <file-path> --password "your-shared-password"
 ```
 
-No output from `cmp` means the files match.
+Example:
+
+```bash
+cargo run --bin client -- 172.20.10.2:8080 ~/Downloads/photos.jpg --password "1234"
+```
+
+Both laptops must use the same password and be connected to the same Wi-Fi network or hotspot.
+
+## Resume a transfer
+
+If a transfer is interrupted, rerun the exact same client command. RustFast remembers the transfer metadata in a local `<file>.rustfast.json` sidecar file and sends only chunks missing on the receiver.
+
+## Troubleshooting
+
+- Use the receiver laptop's real Wi-Fi address on the client; never use `0.0.0.0` as the destination.
+- If the client times out, confirm both devices are on the same network and allow incoming TCP port `8080` through the receiver's firewall.
+- Ensure the file path exists and the password is identical on both laptops.

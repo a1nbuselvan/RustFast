@@ -1,14 +1,13 @@
-use clap::Parser;
-use mdns_sd::{ServiceDaemon, ServiceEvent};
-use qrcode::render::unicode;
-use rustdrop::{
-    CHUNK, CHUNK_SIZE, LocalTransfer, MAGIC, START, TransferMeta, chunk_count, crypt, random_nonce,
-    read_json, write_json,
-};
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Instant, SystemTime},
+};
+
+use clap::Parser;
+use rustfast::{
+    CHUNK_SIZE, LocalTransfer, PROTOCOL_MAGIC, REQUEST_CHUNK, REQUEST_MANIFEST, TransferMeta,
+    chunk_count, chunk_length, encrypt, random_nonce, read_json, write_json,
 };
 use tokio::{
     fs::{self, File},
@@ -17,196 +16,205 @@ use tokio::{
     task::JoinSet,
 };
 use uuid::Uuid;
+
+const MIN_WORKERS: usize = 1;
+const MAX_WORKERS: usize = 8;
+
 #[derive(Parser)]
+#[command(about = "Send an encrypted RustFast file transfer")]
 struct Args {
-    #[arg(index = 1)]
-    server: Option<String>,
-    #[arg(index = 2)]
-    file: Option<PathBuf>,
-    #[arg(long, env = "RUSTDROP_PASSWORD")]
+    /// Receiver address, for example 172.20.10.2:8080.
+    server: String,
+    /// Path of the file to send.
+    file: PathBuf,
+    #[arg(long, env = "RUSTFAST_PASSWORD")]
     password: String,
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 2, value_parser = parse_workers)]
     workers: usize,
-    #[arg(long)]
-    qr: bool,
-    #[arg(long, help = "Find the first RustDrop receiver advertised on this LAN")]
-    discover: bool,
 }
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let a = Args::parse();
-    if a.password.is_empty() {
+    let args = Args::parse();
+    require_password(&args.password)?;
+
+    let transfer = load_or_create_transfer(&args.file).await?;
+    let missing_chunks = request_missing_chunks(&args.server, &transfer.meta).await?;
+    println!(
+        "Sending {}: {} chunk(s) pending",
+        transfer.meta.filename,
+        missing_chunks.len()
+    );
+
+    send_missing_chunks(&args, &transfer, missing_chunks).await?;
+    println!("Transfer complete: {}", transfer.meta.filename);
+    Ok(())
+}
+
+fn require_password(password: &str) -> io::Result<()> {
+    if password.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "set --password or RUSTFAST_PASSWORD",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_workers(value: &str) -> Result<usize, String> {
+    let workers = value
+        .parse::<usize>()
+        .map_err(|_| "workers must be a number".to_owned())?;
+    if (MIN_WORKERS..=MAX_WORKERS).contains(&workers) {
+        Ok(workers)
+    } else {
+        Err(format!(
+            "workers must be between {MIN_WORKERS} and {MAX_WORKERS}"
+        ))
+    }
+}
+
+async fn load_or_create_transfer(path: &Path) -> io::Result<LocalTransfer> {
+    let metadata = fs::metadata(path).await?;
+    if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "set --password or RUSTDROP_PASSWORD",
+            "path is not a regular file",
         ));
     }
-    let (server, file) = if a.discover {
-        // With `--discover`, the first optional positional is the file path.
-        let file = a.file.or_else(|| a.server.map(PathBuf::from));
-        (discover()?, file)
-    } else {
-        (a.server.ok_or_else(usage_error)?, a.file)
-    };
-    if a.qr {
-        show_qr(&server)?
-    }
-    let file = file.ok_or_else(usage_error)?;
-    let local = state(&file).await?;
-    let mut todo = begin(&server, &local.meta).await?;
-    println!(
-        "{}: {} of {} chunks pending",
-        local.meta.filename,
-        todo.len(),
-        local.meta.chunks
-    );
-    let mut workers = a.workers.clamp(1, 8);
-    let mut done = 0;
-    while !todo.is_empty() {
-        let batch: Vec<_> = todo.drain(..todo.len().min(workers)).collect();
-        let t = Instant::now();
-        let mut jobs = JoinSet::new();
-        for i in batch {
-            let server = server.clone();
-            let password = a.password.clone();
-            let file = file.clone();
-            let meta = local.meta.clone();
-            jobs.spawn(async move { send(&server, &password, &file, &meta, i).await });
-        }
-        let mut failed = false;
-        while let Some(r) = jobs.join_next().await {
-            match r {
-                Ok(Ok(())) => done += 1,
-                Ok(Err(e)) => {
-                    failed = true;
-                    eprintln!("chunk error: {e}")
-                }
-                Err(e) => {
-                    failed = true;
-                    eprintln!("worker error: {e}")
-                }
-            }
-        }
-        if failed {
-            return Err(io::Error::other(
-                "interrupted; run the same command to resume",
-            ));
-        }
-        if t.elapsed().as_millis() < 800 {
-            workers = (workers + 1).min(8);
-        } else if t.elapsed().as_millis() > 2_000 {
-            workers = workers.saturating_sub(1).max(1);
-        }
-        println!(
-            "Progress {done}/{} chunks; adaptive concurrency: {workers}",
-            local.meta.chunks
-        );
-    }
-    println!("Transfer complete: {}", local.meta.filename);
-    Ok(())
-}
-fn usage_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "Usage: client <server-ip:port> <file-path> --password <password>\n   or: client --discover <file-path> --password <password>",
-    )
-}
-fn discover() -> io::Result<String> {
-    let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
-    let receiver = daemon
-        .browse("_rustdrop._tcp.local.")
-        .map_err(io::Error::other)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if let Ok(ServiceEvent::ServiceResolved(info)) =
-            receiver.recv_timeout(Duration::from_millis(500))
-        {
-            if let Some(address) = info.get_addresses().iter().next() {
-                return Ok(format!("{address}:{}", info.get_port()));
+
+    let modified = metadata
+        .modified()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file modification time is before 1970",
+            )
+        })?
+        .as_millis();
+    let source = path.to_string_lossy().into_owned();
+    let sidecar = PathBuf::from(format!("{source}.rustfast.json"));
+
+    if let Ok(bytes) = fs::read(&sidecar).await {
+        if let Ok(existing) = serde_json::from_slice::<LocalTransfer>(&bytes) {
+            if existing.source == source
+                && existing.source_size == metadata.len()
+                && existing.source_modified_millis == modified
+            {
+                return Ok(existing);
             }
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no RustDrop receiver discovered within 5 seconds",
-    ))
-}
-fn show_qr(server: &str) -> io::Result<()> {
-    let c = qrcode::QrCode::new(format!("rustdrop://{server}")).map_err(io::Error::other)?;
-    println!(
-        "Invitation QR (password is not embedded):\n{}",
-        c.render::<unicode::Dense1x2>().build()
-    );
-    Ok(())
-}
-async fn state(path: &Path) -> io::Result<LocalTransfer> {
-    let sidecar = PathBuf::from(format!("{}.rustdrop.json", path.display()));
-    let m = fs::metadata(path).await?;
-    let name = path
+
+    let filename = path
         .file_name()
-        .and_then(|x| x.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "UTF-8 filename required"))?
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file needs a UTF-8 filename"))?
         .to_owned();
-    if let Ok(b) = fs::read(&sidecar).await {
-        if let Ok(old) = serde_json::from_slice::<LocalTransfer>(&b) {
-            if old.source == path.to_string_lossy() && old.meta.size == m.len() {
-                return Ok(old);
-            }
-        }
-    }
-    let local = LocalTransfer {
-        source: path.to_string_lossy().into_owned(),
+    let transfer = LocalTransfer {
+        source,
+        source_size: metadata.len(),
+        source_modified_millis: modified,
         meta: TransferMeta {
             id: Uuid::new_v4(),
-            filename: name,
-            size: m.len(),
+            filename,
+            size: metadata.len(),
             chunk_size: CHUNK_SIZE,
-            chunks: chunk_count(m.len()),
+            chunks: chunk_count(metadata.len()),
         },
     };
     fs::write(
         sidecar,
-        serde_json::to_vec_pretty(&local).map_err(io::Error::other)?,
+        serde_json::to_vec_pretty(&transfer).map_err(io::Error::other)?,
     )
     .await?;
-    Ok(local)
+    Ok(transfer)
 }
-async fn begin(server: &str, m: &TransferMeta) -> io::Result<Vec<u32>> {
-    let mut s = TcpStream::connect(server).await?;
-    s.write_u32(MAGIC).await?;
-    s.write_u8(START).await?;
-    write_json(&mut s, m).await?;
-    read_json(&mut s).await
+
+async fn request_missing_chunks(server: &str, meta: &TransferMeta) -> io::Result<Vec<u32>> {
+    let mut stream = TcpStream::connect(server).await?;
+    stream.write_u32(PROTOCOL_MAGIC).await?;
+    stream.write_u8(REQUEST_MANIFEST).await?;
+    write_json(&mut stream, meta).await?;
+    read_json(&mut stream).await
 }
-async fn send(
+
+async fn send_missing_chunks(
+    args: &Args,
+    transfer: &LocalTransfer,
+    mut pending: Vec<u32>,
+) -> io::Result<()> {
+    let mut workers = args.workers;
+    let mut sent = 0usize;
+
+    while !pending.is_empty() {
+        let batch_size = pending.len().min(workers);
+        let batch: Vec<_> = pending.drain(..batch_size).collect();
+        let started = Instant::now();
+        let mut tasks = JoinSet::new();
+
+        for index in batch {
+            let server = args.server.clone();
+            let password = args.password.clone();
+            let path = args.file.clone();
+            let meta = transfer.meta.clone();
+            tasks.spawn(async move { send_chunk(&server, &password, &path, &meta, index).await });
+        }
+
+        while let Some(result) = tasks.join_next().await {
+            result.map_err(io::Error::other)??;
+            sent += 1;
+        }
+
+        workers = adjust_workers(workers, started.elapsed().as_millis());
+        println!(
+            "Progress: {sent}/{} chunks (next batch: {workers} worker(s))",
+            transfer.meta.chunks
+        );
+    }
+    Ok(())
+}
+
+fn adjust_workers(workers: usize, elapsed_millis: u128) -> usize {
+    if elapsed_millis < 800 {
+        (workers + 1).min(MAX_WORKERS)
+    } else if elapsed_millis > 2_000 {
+        workers.saturating_sub(1).max(MIN_WORKERS)
+    } else {
+        workers
+    }
+}
+
+async fn send_chunk(
     server: &str,
     password: &str,
     path: &Path,
-    m: &TransferMeta,
-    i: u32,
+    meta: &TransferMeta,
+    index: u32,
 ) -> io::Result<()> {
-    let mut f = File::open(path).await?;
-    f.seek(std::io::SeekFrom::Start(i as u64 * m.chunk_size))
+    let length = chunk_length(meta, index)?;
+    let mut input = File::open(path).await?;
+    input
+        .seek(std::io::SeekFrom::Start(index as u64 * meta.chunk_size))
         .await?;
-    let n = if i + 1 == m.chunks {
-        m.size - i as u64 * m.chunk_size
-    } else {
-        m.chunk_size
-    } as usize;
-    let mut p = vec![0; n];
-    f.read_exact(&mut p).await?;
+    let mut plaintext = vec![0; length];
+    input.read_exact(&mut plaintext).await?;
+
     let nonce = random_nonce();
-    let e = crypt(password, &nonce, &p)?;
-    let mut s = TcpStream::connect(server).await?;
-    s.write_u32(MAGIC).await?;
-    s.write_u8(CHUNK).await?;
-    write_json(&mut s, &m.id).await?;
-    s.write_u32(i).await?;
-    s.write_all(&nonce).await?;
-    s.write_u32(e.len() as u32).await?;
-    s.write_all(&e).await?;
-    if s.read_u8().await? != 1 {
-        return Err(io::Error::other("server rejected chunk"));
+    let encrypted = encrypt(password, &nonce, &plaintext)?;
+    let mut stream = TcpStream::connect(server).await?;
+    stream.write_u32(PROTOCOL_MAGIC).await?;
+    stream.write_u8(REQUEST_CHUNK).await?;
+    write_json(&mut stream, &meta.id).await?;
+    stream.write_u32(index).await?;
+    stream.write_all(&nonce).await?;
+    stream.write_u32(encrypted.len() as u32).await?;
+    stream.write_all(&encrypted).await?;
+    stream.flush().await?;
+    if stream.read_u8().await? != 1 {
+        return Err(io::Error::other("receiver rejected chunk"));
     }
     Ok(())
 }
