@@ -1,1 +1,1 @@
-Hello from RustFast
+Hello World
